@@ -8,7 +8,15 @@ and saves the processed dataset.
 import pandas as pd
 import numpy as np
 import re
-import os
+import hashlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+NETFLIX = ROOT / "NetflixOriginals.xlsx"
+IMDB = ROOT / "imdb_top_1000.xlsx"
+TMDB = ROOT / "data/raw/TMDB_movie_dataset_v11.csv"
+CATALOG = ROOT / "data/processed/entertainment_data.csv"
+SNAPSHOT = "6dd72eae8e3ecef9c6663a779a098f9b76477f7512f7a569b8f45afd32b39b6b"
 
 
 HINDI_IMDB_TITLES = {
@@ -104,7 +112,22 @@ def load_imdb(path):
 
 
 def load_tmdb(path, min_vote_count=TMDB_MIN_VOTE_COUNT):
-    df = pd.read_csv(path, low_memory=False)
+    with open(path, "rb") as raw:
+        if hashlib.file_digest(raw, "sha256").hexdigest() != SNAPSHOT:
+            raise ValueError("TMDB snapshot changed. Review the version and checksum before rebuilding.")
+    counts = dict(raw=0, unreleased=0, adult=0, low_votes=0)
+    parts = []
+    for chunk in pd.read_csv(path, chunksize=50000):
+        counts["raw"] += len(chunk)
+        released = chunk["status"].fillna("").str.lower().eq("released")
+        adult = chunk["adult"].astype(str).str.lower().isin(["true", "1", "yes"])
+        votes = pd.to_numeric(chunk["vote_count"], errors="coerce").fillna(0)
+        counts["unreleased"] += int((~released).sum())
+        counts["adult"] += int((released & adult).sum())
+        counts["low_votes"] += int((released & ~adult & (votes < min_vote_count)).sum())
+        chunk["vote_count"] = votes
+        parts.append(chunk[released & ~adult & (votes >= min_vote_count)].copy())
+    df = pd.concat(parts, ignore_index=True)
     df = df.rename(columns={
         "title": "title",
         "genres": "genre",
@@ -112,13 +135,6 @@ def load_tmdb(path, min_vote_count=TMDB_MIN_VOTE_COUNT):
         "runtime": "duration",
         "vote_average": "rating",
     })
-
-    status_mask = df.get("status", "").fillna("").astype(str).str.lower().eq("released")
-    adult_mask = df.get("adult", False).fillna(False).astype(str).str.lower().isin({"true", "1", "yes"})
-    df = df[status_mask & (~adult_mask)].copy()
-
-    df["vote_count"] = pd.to_numeric(df.get("vote_count"), errors="coerce").fillna(0)
-    df = df[df["vote_count"] >= min_vote_count].copy()
 
     df["language"] = df.get("spoken_languages", "").fillna("").astype(str)
     language_missing = df["language"].str.strip().eq("")
@@ -154,33 +170,24 @@ def load_tmdb(path, min_vote_count=TMDB_MIN_VOTE_COUNT):
             | keyword_series.str.strip().ne("")
         )
     )
+    counts["missing_signal"] = int((~has_signal).sum())
     df = df[has_signal].copy()
     df = df.sort_values(["vote_count", "rating", "popularity"], ascending=False, na_position="last")
+    df.attrs["audit"] = counts
     return df
 
 
-def preprocess_dataset(netflix_path, imdb_path, output_path, tmdb_path=None):
-    netflix = load_netflix(netflix_path)
-    imdb = load_imdb(imdb_path)
-    tmdb = None
-    if tmdb_path and os.path.exists(tmdb_path):
-        tmdb = load_tmdb(tmdb_path)
-    elif tmdb_path:
-        print(f"TMDB dataset not found at {tmdb_path}; continuing without it.")
+def load_sources(netflix_path=NETFLIX, imdb_path=IMDB, tmdb_path=TMDB):
+    for path in (netflix_path, imdb_path, tmdb_path):
+        if not Path(path).is_file():
+            raise FileNotFoundError(f"Required input missing: {path}")
+    return [load_imdb(imdb_path), load_tmdb(tmdb_path), load_netflix(netflix_path)]
 
-    # Keep only columns we need
+
+def clean_sources(datasets):
     cols = ["title", "genre", "description", "language", "duration",
             "episodes", "rating", "cast", "keywords", "source", "poster_url"]
-    netflix = netflix[[c for c in cols if c in netflix.columns]]
-    imdb = imdb[[c for c in cols if c in imdb.columns]]
-    datasets = [imdb]
-    if tmdb is not None:
-        tmdb = tmdb[[c for c in cols if c in tmdb.columns]]
-        datasets.append(tmdb)
-    datasets.append(netflix)
-
-    # Combine in priority order so richer sources are kept on duplicate titles.
-    combined = pd.concat(datasets, ignore_index=True)
+    combined = pd.concat([df[cols] for df in datasets], ignore_index=True)
 
     # Clean text fields
     text_cols = ["title", "genre", "description", "language", "cast", "keywords"]
@@ -209,7 +216,11 @@ def preprocess_dataset(netflix_path, imdb_path, output_path, tmdb_path=None):
     # Remove rows with missing titles
     combined = combined[combined["title"].str.len() > 0]
 
-    # Build combined_features column
+    return combined.copy()
+
+
+def build_catalog(cleaned):
+    combined = cleaned.copy()
     def build_features(row):
         parts = [
             row.get("genre", ""),
@@ -227,28 +238,24 @@ def preprocess_dataset(netflix_path, imdb_path, output_path, tmdb_path=None):
     # Drop duplicate titles (prefer keeping first occurrence)
     combined = combined.drop_duplicates(subset=["title"], keep="first")
 
-    # Save
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    combined.to_csv(output_path, index=False)
-    print(f"Processed dataset saved to {output_path}")
-    print(f"Shape: {combined.shape}")
-    print(f"Columns: {list(combined.columns)}")
+    if combined.empty or not combined["combined_features"].str.strip().ne("").all():
+        raise ValueError("Empty catalog or missing features")
+    return combined.reset_index(drop=True)
+
+
+def preprocess_dataset(netflix_path=NETFLIX, imdb_path=IMDB, output_path=CATALOG, tmdb_path=TMDB):
+    combined = build_catalog(clean_sources(load_sources(netflix_path, imdb_path, tmdb_path)))
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    candidate = output.with_suffix(".candidate.csv")
+    combined.to_csv(candidate, index=False)
+    if output.exists():
+        pd.testing.assert_frame_equal(pd.read_csv(output), pd.read_csv(candidate), check_exact=True)
+        candidate.unlink()
+    else:
+        candidate.replace(output)
     return combined
 
 
 if __name__ == "__main__":
-    BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    netflix_path = os.path.join(BASE, "data", "raw", "NetflixOriginals.xlsx")
-    imdb_path = os.path.join(BASE, "data", "raw", "imdb_top_1000.xlsx")
-    tmdb_path = os.path.join(BASE, "data", "raw", "TMDB_movie_dataset_v11.csv")
-    output_path = os.path.join(BASE, "data", "processed", "entertainment_data.csv")
-
-    # Fallback to common absolute paths if raw folder doesn't exist
-    if not os.path.exists(netflix_path):
-        netflix_path = r"C:\Users\thaku\NetflixOriginals.xlsx"
-    if not os.path.exists(imdb_path):
-        imdb_path = r"C:\Users\thaku\imdb_top_1000.xlsx"
-    if not os.path.exists(tmdb_path):
-        tmdb_path = r"C:\Users\thaku\Downloads\TMDB_movie_dataset_v11.csv"
-
-    preprocess_dataset(netflix_path, imdb_path, output_path, tmdb_path=tmdb_path)
+    print(preprocess_dataset()["source"].value_counts())

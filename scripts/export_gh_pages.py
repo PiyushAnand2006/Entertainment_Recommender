@@ -1,87 +1,31 @@
-"""
-Export dataset metadata, trends, and pre-calculated recommendations into public/data/
-for native zero-backend GitHub Pages static hosting.
-"""
-
-import os
-import sys
+"""Build static copies from the Flask client and fitted catalog."""
 import json
+import sys
+from pathlib import Path
+import shutil
 import pandas as pd
-import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC_DIR = os.path.join(BASE_DIR, "src")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from api_server import ARTWORK, poster_fields, app, clean_title, clean_description, map_source_display
+from recommendation_engine import load_model, MIN_SCORE
 
-from api_server import get_dataframe, clean_title, clean_description, map_source_display
-
-PUBLIC_DATA_DIR = os.path.join(BASE_DIR, "public", "data")
-os.makedirs(PUBLIC_DATA_DIR, exist_ok=True)
-
-df = get_dataframe()
-
-# 1. Export Trends
-valid_df = df[df["poster_url"].fillna("").str.startswith("http") & df["description"].fillna("").str.len().gt(10)].copy()
-valid_df["rating"] = pd.to_numeric(valid_df["rating"], errors="coerce").fillna(0)
-top_items = valid_df.sort_values("rating", ascending=False).head(20)
-
-trends_data = []
-for _, row in top_items.iterrows():
-    trends_data.append({
-        "title": clean_title(row.get("title")),
-        "genre": str(row.get("genre", "")).title() if pd.notna(row.get("genre")) else "Drama",
-        "rating": round(float(row["rating"]), 1) if pd.notna(row.get("rating")) and row["rating"] > 0 else None,
-        "source": map_source_display(row.get("source")),
-        "poster_url": str(row.get("poster_url", "")).strip(),
-        "description": clean_description(row.get("description"), row.get("genre")),
-        "language": str(row.get("language", "")).title() if pd.notna(row.get("language")) else "English",
-        "duration": int(row["duration"]) if pd.notna(row.get("duration")) and row["duration"] > 0 else None,
-    })
-
-with open(os.path.join(PUBLIC_DATA_DIR, "trends.json"), "w", encoding="utf-8") as f:
-    json.dump({"status": "success", "data": trends_data}, f, indent=2)
-
-# 2. Export Meta
-genres = set()
-for val in df["genre"].dropna().astype(str):
-    for token in val.split():
-        t = token.strip().lower()
-        if t and t not in ["nan", "none"]:
-            genres.add(t)
-
-languages = set()
-for val in df["language"].dropna().astype(str):
-    for token in val.split():
-        t = token.strip().lower()
-        if t and t not in ["nan", "none"]:
-            languages.add(t)
-
-titles = sorted([clean_title(t) for t in df["title"].dropna().unique() if clean_title(t)])
-
-meta_data = {
-    "status": "success",
-    "sources": ["netflix", "imdb", "tmdb"],
-    "genres": sorted(list(genres)),
-    "languages": sorted(list(languages)),
-    "titles": titles,
-    "total_titles": len(titles),
-}
-
-with open(os.path.join(PUBLIC_DATA_DIR, "meta.json"), "w", encoding="utf-8") as f:
-    json.dump(meta_data, f, indent=2)
-
-# 3. Export Catalog Items with features for client-side search/recommendation
+df, _, matrix = load_model()
+matrix.sort_indices()
+client = app.test_client()
+app.testing = True
+app.json.sort_keys = False
+meta = client.get("/api/meta").get_json()
+trends = client.get("/api/trends").get_json()
 catalog_items = []
-for _, row in df.iterrows():
+for i, (_, row) in enumerate(df.iterrows()):
     c_title = clean_title(row.get("title"))
     if not c_title:
-        continue
+        raise ValueError(f"Invalid display title at row {i}")
     r_val = pd.to_numeric(row.get("rating"), errors="coerce")
-    r_float = round(float(r_val), 1) if pd.notna(r_val) and r_val > 0 else None
+    r_float = float(r_val) if pd.notna(r_val) and r_val > 0 else None
     
+    start, stop = matrix.indptr[i:i+2]
     catalog_items.append({
         "title": c_title,
         "genre": str(row.get("genre", "")).title() if pd.notna(row.get("genre")) else "Drama",
@@ -91,11 +35,52 @@ for _, row in df.iterrows():
         "language": str(row.get("language", "")).title() if pd.notna(row.get("language")) else "English",
         "duration": int(row["duration"]) if pd.notna(row.get("duration")) and row["duration"] > 0 else None,
         "episodes": int(row["episodes"]) if pd.notna(row.get("episodes")) and row["episodes"] > 0 else None,
-        "poster_url": str(row.get("poster_url", "")).strip(),
-        "combined": str(row.get("combined_features", "")).lower()
+        **poster_fields(row),
+        "indices": matrix.indices[start:stop].tolist(),
+        "weights": matrix.data[start:stop].tolist(),
     })
 
-with open(os.path.join(PUBLIC_DATA_DIR, "catalog.json"), "w", encoding="utf-8") as f:
-    json.dump(catalog_items, f, indent=2)
+# Keep the home page independent of the recommendation vectors.
+by_title = {item["title"].lower(): item for item in catalog_items}
+featured = []
+for film in ARTWORK["featured"]:
+    item = by_title[film["title"]]
+    if item["source"] != "tmdb":
+        raise ValueError("Artwork and catalog are out of sync")
+    featured.append({**film, "title": item["title"], "poster_url": item["poster_url"],
+                     "duration": item["duration"], "rating": item["rating"],
+                     "language": item["language"], "source": item["source"]})
 
-print(f"Exported static data to {PUBLIC_DATA_DIR} successfully!")
+collections = {"Top rated": trends["data"]}
+used = {item["title"] for item in trends["data"]}
+ranked = sorted(catalog_items, key=lambda item: item["rating"] or 0, reverse=True)
+for label, genre in [("Science fiction", "science fiction"), ("Thrillers", "thriller"),
+                     ("Animation", "animation"), ("Netflix originals", None)]:
+    titles = []
+    for item in ranked:
+        if item["title"] in used or not (item.get("poster_path") or item["source"] == "tmdb"):
+            continue
+        if genre and genre not in item["genre"].lower():
+            continue
+        if not genre and item["source"] != "netflix":
+            continue
+        titles.append({key: item[key] for key in ("title", "source", "poster_url", "poster_path", "rating")
+                       if key in item})
+        if len(titles) == 16:
+            break
+    if len(titles) >= 6:
+        collections[label] = titles
+        used.update(item["title"] for item in titles)
+
+home = {"featured": featured, "collections": collections}
+catalog = {"cutoff": MIN_SCORE, "items": catalog_items}
+for name, data in (("home", home), ("catalog", catalog), ("meta", meta), ("trends", trends)):
+    formatting = {"separators": (",", ":")} if name in ("home", "catalog") else {"indent": 2}
+    payload = json.dumps(data, allow_nan=False, **formatting)
+    for folder in (ROOT, ROOT / "public", ROOT / "docs"):
+        (folder / "data").mkdir(parents=True, exist_ok=True)
+        (folder / "data" / f"{name}.json").write_text(payload, encoding="utf-8")
+for folder in (ROOT, ROOT / "public", ROOT / "docs"):
+    for asset in ("index.html", "styles.css", "app.js"):
+        shutil.copyfile(ROOT / "src/static" / asset, folder / asset)
+print(f"Exported {len(catalog_items)} titles")

@@ -5,105 +5,65 @@ Provides a recommend() function to fetch similar titles.
 """
 
 import os
+from functools import lru_cache
 import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
-# Global variables for lazy loading
-_df = None
-_vectorizer = None
-_tfidf_matrix = None
-_indices = None
-_loaded_csv_path = None
-_loaded_csv_mtime = None
+CATALOG = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "processed", "entertainment_data.csv")
+MIN_SCORE = 0.23
+
+def load_model(processed_csv_path=None):
+    path = processed_csv_path or CATALOG
+    return _fit(path, os.stat(path).st_mtime_ns)
 
 
-def _load_data(processed_csv_path):
-    global _df, _vectorizer, _tfidf_matrix, _indices
-    global _loaded_csv_path, _loaded_csv_mtime
-    if not os.path.exists(processed_csv_path):
-        raise FileNotFoundError(f"Processed dataset not found at {processed_csv_path}")
-
-    csv_mtime = os.path.getmtime(processed_csv_path)
-    if (
-        _df is not None
-        and _loaded_csv_path == processed_csv_path
-        and _loaded_csv_mtime == csv_mtime
-    ):
-        return
-
-    _df = pd.read_csv(processed_csv_path)
+@lru_cache(maxsize=1)
+def _fit(processed_csv_path, modified_ns):
+    df = pd.read_csv(processed_csv_path)
     # Ensure combined_features exists
-    if "combined_features" not in _df.columns:
+    if "combined_features" not in df.columns:
         raise ValueError("Dataset missing 'combined_features' column. Run preprocessing first.")
 
-    # Drop rows with empty combined_features
-    _df = _df[_df["combined_features"].fillna("").str.len() > 0].reset_index(drop=True)
+    if df["combined_features"].fillna("").str.strip().eq("").any() or not df["title"].is_unique:
+        raise ValueError("Empty features or duplicate titles")
+    vectorizer = TfidfVectorizer(stop_words="english", max_features=5000)
+    matrix = vectorizer.fit_transform(df["combined_features"])
+    df.index = pd.Index(df.title.str.lower(), name="key")
+    if not df.index.is_unique or df.index.hasnans:
+        raise ValueError("Missing or ambiguous title")
+    return df, vectorizer, matrix
 
-    _vectorizer = TfidfVectorizer(stop_words="english", max_features=5000)
-    _tfidf_matrix = _vectorizer.fit_transform(_df["combined_features"])
-    _indices = pd.Series(_df.index, index=_df["title"]).to_dict()
-    _loaded_csv_path = processed_csv_path
-    _loaded_csv_mtime = csv_mtime
 
-
-def recommend(title, top_n=5, processed_csv_path=None):
-    """
-    Recommend similar entertainment content based on cosine similarity.
-
-    Args:
-        title (str): Exact or case-insensitive title from the dataset.
-        top_n (int): Number of recommendations to return.
-        processed_csv_path (str): Path to processed CSV. Auto-detected if None.
-
-    Returns:
-        list of dicts with title, genre, rating, description, similarity_score
-    """
-    if processed_csv_path is None:
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        processed_csv_path = os.path.join(base, "data", "processed", "entertainment_data.csv")
-        if not os.path.exists(processed_csv_path):
-            processed_csv_path = r"C:\Users\thaku\entertainment-recommender\data\processed\entertainment_data.csv"
-
-    _load_data(processed_csv_path)
-
-    # Normalize input title for matching
-    title_clean = title.lower().strip()
-    # Try exact match first, then partial
-    matched_title = None
-    if title_clean in _indices:
-        matched_title = title_clean
-    else:
-        for t in _indices.keys():
-            if title_clean == t or title_clean in t:
-                matched_title = t
-                break
-
-    if matched_title is None:
+def recommend(title, top_n=5, processed_csv_path=None, *, source="all", genre="all",
+              language="all", rating=0):
+    """Rank eligible titles by cosine, breaking ties in catalog order."""
+    df, _, matrix = load_model(processed_csv_path)
+    idx = df.index.get_indexer([title.strip().lower()])[0]
+    if idx < 0 or top_n <= 0:
         return []
-
-    idx = _indices[matched_title]
-    sim_scores = cosine_similarity(_tfidf_matrix[idx], _tfidf_matrix).ravel()
-    sim_scores[idx] = -1.0
-
-    candidate_count = min(max(int(top_n), 0), len(sim_scores) - 1)
-    if candidate_count <= 0:
-        return []
-
-    top_indices = np.argpartition(sim_scores, -candidate_count)[-candidate_count:]
-    top_indices = top_indices[np.argsort(sim_scores[top_indices])[::-1]]
-
+    # TF-IDF rows already have unit length.
+    scores = (matrix @ matrix[idx].T).toarray().ravel().round(8)
+    scores[idx] = -1
+    eligible = scores >= MIN_SCORE
+    for field, value in (("source", source), ("genre", genre), ("language", language)):
+        if value and value.lower() != "all":
+            eligible &= df[field].fillna("").str.lower().str.split().map(
+                lambda tokens: value.lower() in tokens).to_numpy(dtype=bool)
+    if rating:
+        eligible &= df.rating.fillna(0).to_numpy() >= rating
+    candidates = np.flatnonzero(eligible)
+    ranked = candidates[np.argsort(-scores[candidates], kind="stable")[:top_n]]
     results = []
-    for i in top_indices:
-        score = sim_scores[i]
-        row = _df.iloc[i]
+    for i in ranked:
+        score = scores[i]
+        row = df.iloc[i]
         results.append({
             "title": row.get("title", ""),
             "genre": row.get("genre", ""),
             "rating": row.get("rating", None),
             "description": row.get("description", ""),
-            "similarity_score": round(float(score), 4),
+            "similarity_score": float(score),
             "source": row.get("source", ""),
             "language": row.get("language", ""),
             "duration": row.get("duration", None),

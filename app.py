@@ -8,7 +8,6 @@ import sys
 import time
 import socket
 import streamlit as st
-import streamlit.components.v1 as components
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(BASE_DIR, "src")
@@ -62,4 +61,4 @@ if not is_port_in_use(API_PORT):
     start_server_in_thread(port=API_PORT)
     time.sleep(1.0)
 
-components.iframe(f"http://127.0.0.1:{API_PORT}", height=1000, scrolling=True)
+st.iframe(f"http://127.0.0.1:{API_PORT}", height=1000)
