@@ -19,9 +19,9 @@ Open http://localhost:8501 on the same machine. Streamlit embeds Flask on port 8
 
 ## Reproduce the dataset
 
-A full rebuild requires all three inputs. Keep the tracked `NetflixOriginals.xlsx` and `imdb_top_1000.xlsx` at the repository root. Download [TMDB version 937 from Kaggle](https://www.kaggle.com/datasets/asaniczka/tmdb-movies-dataset-2023-930k-movies/versions/937) or use the [versioned CSV endpoint](https://api.kaggle.com/v1/datasets/download/asaniczka/tmdb-movies-dataset-2023-930k-movies/TMDB_movie_dataset_v11.csv?datasetVersionNumber=937). Extract the file if necessary and place it at `data/raw/TMDB_movie_dataset_v11.csv`. Git ignores this directory.
+A full rebuild requires all three inputs. Keep the tracked `NetflixOriginals.xlsx` and `imdb_top_1000.xlsx` at the repository root. Download [TMDB Kaggle version 1132](https://www.kaggle.com/datasets/asaniczka/tmdb-movies-dataset-2023-930k-movies/versions/1132), extract `TMDB_movie_dataset_v11.csv`, and place it at `data/raw/TMDB_movie_dataset_v11_new.csv`. Git ignores this directory.
 
-The May 15, 2026 snapshot contains 1,424,191 rows and 631,011,570 bytes. Its SHA-256 is `6dd72eae8e3ecef9c6663a779a098f9b76477f7512f7a569b8f45afd32b39b6b`. The daily export changes. The loader rejects a different checksum. Review the source and revalidate the baseline before intentionally switching versions.
+The downloaded Kaggle version 1132 snapshot contains 1,565,510 rows and 688,026,260 bytes. Its SHA-256 is `e11165ef0efd9485bdd469dba22b6b4d86d1e00c2fa1ef4d140168411e1b81c9`. The loader rejects a different checksum. The catalog keeps released, non-adult titles through 2025. Established titles still require at least 200 votes; 2025 titles can also enter with a genre and overview of at least 80 characters. Records deduplicate by IMDb/TMDB ID where possible. Existing catalog sources keep their IMDb, TMDB, Netflix title priority; new 2025 titles retain distinct IDs and get a year suffix when their display title collides.
 
 | Notebook | What to inspect |
 | --- | --- |
@@ -45,21 +45,20 @@ python scripts/export_gh_pages.py
 python -m http.server 8000 --bind 127.0.0.1 --directory docs
 ```
 
-The preprocessing script writes a new `data/processed/entertainment_data.csv` when absent. When a baseline exists, it compares the rebuilt values column by column. Differences stop the run and leave a candidate CSV for review. TMDB contributes 11,784 rows after screening for release status, adult content, at least 200 votes and metadata. Deduplication prioritizes IMDb, TMDB and then Netflix. The final 11,899 titles include 999 IMDb, 10,565 TMDB and 335 Netflix entries. Normalized titles can conflate remakes. IMDb languages include inferred defaults and Netflix lacks cast and description fields.
+The preprocessing script writes a new `data/processed/entertainment_data.csv` when absent. When a baseline exists, it compares the rebuilt values column by column. Differences stop the run and leave a candidate CSV for review. The final 25,175 unique titles include 999 IMDb, 23,841 TMDB and 335 Netflix entries; 13,276 are 2025 TMDB titles. IMDb languages include inferred defaults and Netflix lacks cast and description fields.
 
 ## Ranking and evaluation
 
-The server fits scikit-learn TF-IDF on first use, using up to 5,000 features, English stop words and unit-length rows. It combines genres, language, duration, episode count, keywords, description and cast. The dot product gives cosine similarity. The legacy pickle files are unused. Select an exact catalog title from autocomplete. The engine excludes that title, applies metadata filters, rejects scores below 0.23 and breaks ties by catalog order before limiting results. Browsing ranks by rating instead.
+The server fits scikit-learn TF-IDF on first use using the established catalog as its vocabulary and IDF reference. It separately weights title, genre, keywords, cast, description and language. Title and keyword bigrams preserve phrase and franchise clues; duplicate genre text in keywords is dropped. Scores average weighted field-level cosine similarities, so missing fields contribute zero. Low-vote 2025 titles are ranked after established matches and need keyword, cast or description evidence beyond title overlap. The engine excludes the query title, applies metadata filters and rejects scores below 0.06. Browsing ranks by rating instead.
 
 The cutoff kept three Toy Story sequels and removed two horror matches in a small qualitative review. It also excluded some useful matches. Treat percentages as text similarity, not a probability of enjoyment.
 
 | Fixed sample of 200 titles, seed 42 | K = 5 | K = 10 |
 | --- | ---: | ---: |
-| Precision | 0.5030 | 0.3685 |
-| NDCG | 0.5412 | 0.4341 |
-| Mean recommendations | 3.005 | 4.390 |
+| Precision | 0.7110 | 0.7350 |
+| NDCG | 0.7082 | 0.7269 |
 
-162 queries returned at least one match, 38 returned none and zero failed. Precision divides by K even for short lists. NDCG compares against all possible genre hits in the catalog excluding the query. Genre overlap is a proxy that also appears in the inputs. These results cannot measure viewer satisfaction.
+All 200 sampled queries returned at least one match and zero failed. On a paired sample of the same 200 established titles, the old and expanded catalogs both scored Precision@5 0.831, NDCG@5 0.8348, Precision@10 0.834 and NDCG@10 0.8355, with 10 results per query. Precision divides by K even for short lists. NDCG compares against all possible genre hits in the catalog excluding the query. Genre overlap is a proxy that also appears in the inputs, so these scores overstate independent recommendation quality and cannot measure viewer satisfaction.
 
 ## Daily spotlight and posters
 
@@ -76,7 +75,7 @@ node --test tests/home.test.js
 
 Use Node 18 or later for the last check. Restart Streamlit after updating the artwork. Without a token the preparation script uses the local snapshot and previously resolved matches. If TMDB rejects the token or remains unavailable after retries, the script stops before replacing the last good artwork file. Fix the token or retry later. Only run the export after successful preparation.
 
-The bundled artwork refresh matched 822 IMDb films locally using normalized titles or original titles, release year and runtime within five minutes. TMDB search added 26 film posters and 307 of the 335 Netflix series posters. The other 151 IMDb entries request a 500 px version from the original host and retry the thumbnail on failure. The 28 unmatched Netflix titles keep title-based fallbacks. All 10,565 TMDB titles already have poster URLs. The Netflix originals row requires at least six available posters. These counts describe matched paths, not guaranteed CDN availability.
+The bundled artwork refresh matched 822 IMDb films locally using normalized titles or original titles, release year and runtime within five minutes. TMDB search added 26 IMDb film posters and 307 of the 335 Netflix series posters. The other 151 IMDb entries request a 500 px version from the original host and retry the thumbnail on failure. The 28 unmatched Netflix titles keep title-based fallbacks. All 23,841 TMDB titles already have poster URLs. The Netflix originals row requires at least six available posters. These counts describe matched paths, not guaranteed CDN availability.
 
 On later runs, confirmed matches are reused. The script reports ambiguous or missing matches separately and retries temporary failures. If some requests remain unavailable, rerun preparation to fill those gaps. Missing or expired credentials do not prevent the website from displaying saved artwork.
 

@@ -30,6 +30,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let allTitlesList = [];
   let catalogData = [];
   let cutoff;
+  let scoreDenominator;
+  let catalogFieldRanges = {};
   let currentSourceFilter = 'all';
 
   const API_BASE = '/api';
@@ -310,8 +312,8 @@ document.addEventListener('DOMContentLoaded', () => {
           populateGenreDropdown(jsonMeta.genres || []);
           populateLanguageDropdown(jsonMeta.languages || []);
 
-          const resCat = await fetch('data/catalog.json?v=9');
-          ({items: catalogData, cutoff} = await resCat.json());
+          const resCat = await fetch('data/catalog.json?v=10');
+          ({items: catalogData, cutoff, score_denominator: scoreDenominator, field_ranges: catalogFieldRanges} = await resCat.json());
         } catch (e) {
           console.error('Failed to load static meta:', e);
         }
@@ -563,8 +565,8 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (err) {
       if (catalogData.length === 0) {
         try {
-          const resCat = await fetch('data/catalog.json?v=9');
-          ({items: catalogData, cutoff} = await resCat.json());
+          const resCat = await fetch('data/catalog.json?v=10');
+          ({items: catalogData, cutoff, score_denominator: scoreDenominator, field_ranges: catalogFieldRanges} = await resCat.json());
         } catch (e) { }
       }
       if (requestId === latestRequest) {
@@ -589,7 +591,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (byTitle) {
       const query = catalogData.find(item => item.title.toLowerCase() === selectedTitle.toLowerCase());
-      filtered = query ? rankTitles(query, filtered, cutoff) : [];
+      filtered = query ? rankTitles(query, filtered, cutoff, scoreDenominator, catalogFieldRanges) : [];
       queryHeading.textContent = 'Recommendations for "' + selectedTitle + '"';
     } else {
       filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
@@ -636,6 +638,7 @@ document.addEventListener('DOMContentLoaded', () => {
           </div>
           <div class="card-sim-section">
             <div class="card-sim-label">${simLabel}</div>
+            ${!isGenreMode && item.match_reason ? `<div class="card-match-reason">${item.match_reason}</div>` : ""}
             <div class="sim-progress-bar" ${isGenreMode ? "hidden" : ""}>
               <div class="sim-progress-fill" style="width: ${simPercent}%;"></div>
             </div>
@@ -679,9 +682,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 
-// Unit vectors make the sparse dot product equal to cosine similarity.
-function rankTitles(query, candidates, cutoff) {
+// Average weighted, field-level cosine scores; missing fields contribute zero.
+function rankTitles(query, candidates, cutoff, denominator, fieldRanges) {
   const terms = new Map(query.indices.map((term, i) => [term, query.weights[i]]));
+  const detailTerms = new Map(query.detail_indices.map((term, i) => [term, query.detail_weights[i]]));
   const results = [];
   for (const item of candidates) {
     if (item === query) continue;
@@ -689,12 +693,31 @@ function rankTitles(query, candidates, cutoff) {
     for (let i = 0; i < item.indices.length; i++) {
       score += (terms.get(item.indices[i]) || 0) * item.weights[i];
     }
-    score = Number(score.toFixed(8));
+    score = Number((score / denominator).toFixed(8));
+    if (item.recent_low_vote) {
+      let detail = 0;
+      for (let i = 0; i < item.detail_indices.length; i++) {
+        detail += (detailTerms.get(item.detail_indices[i]) || 0) * item.detail_weights[i];
+      }
+      if (detail / denominator < 0.01) continue;
+    }
     if (score >= cutoff) {
-      results.push({...item, similarity_score: score, similarity_percent: Math.round(score * 100)});
+      const contributions = Object.entries(fieldRanges).map(([field, [start, stop]]) => {
+        let contribution = 0;
+        for (let i = 0; i < item.indices.length; i++) {
+          if (item.indices[i] >= start && item.indices[i] < stop) {
+            contribution += (terms.get(item.indices[i]) || 0) * item.weights[i];
+          }
+        }
+        return [field, contribution];
+      }).filter(([, contribution]) => contribution > 0);
+      const labels = {title: 'Similar title wording', genre: 'Shared genres', keywords: 'Shared keywords', cast: 'Shared cast', description: 'Similar plot details', language: 'Same language'};
+      const matchReason = contributions.sort((a, b) => b[1] - a[1])[0];
+      results.push({...item, similarity_score: score, similarity_percent: Math.round(score * 100),
+        match_reason: matchReason ? labels[matchReason[0]] : 'Shared content'});
     }
   }
-  return results.sort((a, b) => b.similarity_score - a.similarity_score);
+  return results.sort((a, b) => Number(a.recent_low_vote) - Number(b.recent_low_vote) || b.similarity_score - a.similarity_score);
 }
 
 // Rotate a stable catalog order by UTC day, keeping alternate picks for failed images.

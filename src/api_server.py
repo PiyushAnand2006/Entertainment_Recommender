@@ -36,7 +36,7 @@ ARTWORK = json.loads((Path(BASE_DIR) / "data/processed/artwork.json").read_text(
 def poster_fields(row):
     url = row.get("poster_url")
     fields = {"poster_url": str(url).strip() if pd.notna(url) else ""}
-    match = ARTWORK["matches"].get(f"{row['source']}:{row['title']}")
+    match = ARTWORK["matches"].get(f"{row['source']}:{row.get('artwork_title', row['title'])}")
     if match:
         fields["poster_path"] = match["poster"]
     return fields
@@ -247,6 +247,7 @@ def get_recommendations():
             "description": clean_description(r.get("description"), r.get("genre")),
             "similarity_score": raw_score,
             "similarity_percent": sim_pct,
+            "match_reason": r.get("match_reason", "Shared content"),
             "source": disp_source,
             "language": str(r.get("language", "")).title() if pd.notna(r.get("language")) else "English",
             "duration": int(r["duration"]) if pd.notna(r.get("duration")) and r["duration"] > 0 else None,
