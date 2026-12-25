@@ -31,7 +31,9 @@ document.addEventListener('DOMContentLoaded', () => {
   let catalogData = [];
   let cutoff;
   let scoreDenominator;
+  let recentDetailMinScore;
   let catalogFieldRanges = {};
+  let staticMode = false;
   let currentSourceFilter = 'all';
 
   const API_BASE = '/api';
@@ -304,6 +306,7 @@ document.addEventListener('DOMContentLoaded', () => {
           throw new Error('Use static meta fallback');
         }
       } catch (err) {
+        staticMode = true;
         try {
           const resMeta = await fetch('data/meta.json');
           const jsonMeta = await resMeta.json();
@@ -312,12 +315,14 @@ document.addEventListener('DOMContentLoaded', () => {
           populateGenreDropdown(jsonMeta.genres || []);
           populateLanguageDropdown(jsonMeta.languages || []);
 
-          const resCat = await fetch('data/catalog.json?v=10');
-          ({items: catalogData, cutoff, score_denominator: scoreDenominator, field_ranges: catalogFieldRanges} = await resCat.json());
         } catch (e) {
           console.error('Failed to load static meta:', e);
         }
       }
+    }
+    if (staticMode) {
+      cardsGrid.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:2rem; color:var(--text-muted);">Choose a title or filter, then run a search to load recommendations.</div>';
+      return;
     }
     fetchRecommendations();
   }
@@ -565,8 +570,9 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (err) {
       if (catalogData.length === 0) {
         try {
-          const resCat = await fetch('data/catalog.json?v=10');
-          ({items: catalogData, cutoff, score_denominator: scoreDenominator, field_ranges: catalogFieldRanges} = await resCat.json());
+          const resCat = await fetch('data/catalog.json?v=11');
+          ({items: catalogData, cutoff, score_denominator: scoreDenominator,
+            recent_detail_min_score: recentDetailMinScore, field_ranges: catalogFieldRanges} = await resCat.json());
         } catch (e) { }
       }
       if (requestId === latestRequest) {
@@ -591,7 +597,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (byTitle) {
       const query = catalogData.find(item => item.title.toLowerCase() === selectedTitle.toLowerCase());
-      filtered = query ? rankTitles(query, filtered, cutoff, scoreDenominator, catalogFieldRanges) : [];
+      filtered = query ? rankTitles(query, filtered, cutoff, scoreDenominator,
+        recentDetailMinScore, catalogFieldRanges) : [];
       queryHeading.textContent = 'Recommendations for "' + selectedTitle + '"';
     } else {
       filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
@@ -683,7 +690,7 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 // Average weighted, field-level cosine scores; missing fields contribute zero.
-function rankTitles(query, candidates, cutoff, denominator, fieldRanges) {
+function rankTitles(query, candidates, cutoff, denominator, recentDetailMinScore, fieldRanges) {
   const terms = new Map(query.indices.map((term, i) => [term, query.weights[i]]));
   const detailTerms = new Map(query.detail_indices.map((term, i) => [term, query.detail_weights[i]]));
   const results = [];
@@ -699,7 +706,7 @@ function rankTitles(query, candidates, cutoff, denominator, fieldRanges) {
       for (let i = 0; i < item.detail_indices.length; i++) {
         detail += (detailTerms.get(item.detail_indices[i]) || 0) * item.detail_weights[i];
       }
-      if (detail / denominator < 0.01) continue;
+      if (detail / denominator < recentDetailMinScore) continue;
     }
     if (score >= cutoff) {
       const contributions = Object.entries(fieldRanges).map(([field, [start, stop]]) => {

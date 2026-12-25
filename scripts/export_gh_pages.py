@@ -8,7 +8,8 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from api_server import ARTWORK, poster_fields, app, clean_title, clean_description, map_source_display
-from recommendation_engine import load_model, MIN_SCORE, SCORE_DENOMINATOR, MATCH_FIELDS
+from recommendation_engine import (load_model, MIN_SCORE, SCORE_DENOMINATOR,
+                                   RECENT_DETAIL_MIN_SCORE, MATCH_FIELDS)
 
 df, vectorizer, matrix = load_model()
 matrix.sort_indices()
@@ -79,7 +80,8 @@ for label, genre in [("Science fiction", "science fiction"), ("Thrillers", "thri
         used.update(item["title"] for item in titles)
 
 home = {"featured": featured, "collections": collections}
-catalog = {"cutoff": MIN_SCORE, "score_denominator": SCORE_DENOMINATOR, "items": catalog_items}
+catalog = {"cutoff": MIN_SCORE, "score_denominator": SCORE_DENOMINATOR,
+           "recent_detail_min_score": RECENT_DETAIL_MIN_SCORE, "items": catalog_items}
 catalog["field_ranges"] = {
     name: [bounds.start, bounds.stop]
     for name, bounds in vectorizer.output_indices_.items()
